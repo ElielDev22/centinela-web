@@ -3,7 +3,9 @@
 Rutas:
   /            -> estado (sirve para el "despertador")
   /verificar   -> inicia sesión con Discord y da Civil + Verificado
-  /roblox      -> inicia sesión con Discord y luego con Roblox; vincula la cuenta de Roblox
+  /roblox      -> inicia sesión con Discord y vincula la cuenta de Roblox que el jugador tenga
+                  conectada en Discord (Ajustes > Conexiones). Si defines ROBLOX_CLIENT_ID y
+                  ROBLOX_CLIENT_SECRET, usa en cambio el inicio de sesión de Roblox (OAuth).
   /callback/discord, /callback/roblox -> retornos de cada inicio de sesión
 
 La web usa el token del bot SOLO para llamadas REST (dar roles y avisar en un canal);
@@ -129,7 +131,8 @@ def iniciar(flujo: str):
     session["state"] = secrets.token_urlsafe(24)
     params = {
         "client_id": DISCORD_CLIENT_ID, "redirect_uri": f"{BASE_URL}/callback/discord",
-        "response_type": "code", "scope": "identify", "state": session["state"],
+        "response_type": "code", "state": session["state"],
+        "scope": "identify connections" if flujo == "roblox" else "identify",
     }
     return redirect("https://discord.com/oauth2/authorize?" + urlencode(params))
 
@@ -146,8 +149,6 @@ def verificar():
 
 @app.route("/roblox")
 def roblox():
-    if not (ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET):
-        return error("La conexión con Roblox aún no está configurada.", 503)
     return iniciar("roblox")
 
 
@@ -166,8 +167,8 @@ def callback_discord():
     )
     if token.status_code != 200:
         return error("Discord no confirmó la autorización. Inténtalo de nuevo.")
-    usuario = requests.get(f"{API}/users/@me", timeout=10, headers={
-        "Authorization": f"Bearer {token.json()['access_token']}", "User-Agent": USER_AGENT})
+    acceso = {"Authorization": f"Bearer {token.json()['access_token']}", "User-Agent": USER_AGENT}
+    usuario = requests.get(f"{API}/users/@me", timeout=10, headers=acceso)
     if usuario.status_code != 200:
         return error("No pude leer tu usuario de Discord.")
     uid = usuario.json()["id"]
@@ -179,7 +180,26 @@ def callback_discord():
             return error(motivo)
         return pagina("¡Verificación Exitosa!", "Tu cuenta ha sido verificada correctamente y se te han otorgado los accesos. Ya puedes volver a Discord.")
 
-    # Flujo Roblox: ahora toca iniciar sesión en Roblox
+    # Flujo Roblox sin app OAuth: se lee la conexión de Roblox que el jugador tiene en Discord
+    if not (ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET):
+        conexiones = requests.get(f"{API}/users/@me/connections", timeout=10, headers=acceso)
+        if conexiones.status_code != 200:
+            return error("No pude leer tus conexiones de Discord. Inténtalo de nuevo.")
+        roblox = next((c for c in conexiones.json() if c.get("type") == "roblox"), None)
+        if roblox is None or not roblox.get("verified", True):
+            session.clear()
+            return error("No tienes una cuenta de Roblox conectada en Discord. Ve a Ajustes de usuario → "
+                         "Conexiones → Roblox, conéctala y vuelve a pulsar el botón.")
+        roblox_id = str(roblox.get("id", ""))
+        nombre = re.sub(r"[^A-Za-z0-9_]", "", roblox.get("name") or "")
+        session.clear()
+        if not roblox_id.isdigit() or not nombre:
+            return error("Discord no devolvió los datos de tu cuenta de Roblox.")
+        if not avisar_vinculo(uid, roblox_id, nombre):
+            return error("No pude registrar el vínculo. Avisa a la administración.", 500)
+        return pagina("¡Cuenta vinculada!", f"Tu cuenta de Roblox ({nombre}) quedó vinculada a tu usuario de Discord. Ya puedes volver a Discord.")
+
+    # Flujo Roblox con app OAuth: ahora toca iniciar sesión en Roblox
     session["discord_id"] = uid
     session["state_roblox"] = secrets.token_urlsafe(24)
     params = {
